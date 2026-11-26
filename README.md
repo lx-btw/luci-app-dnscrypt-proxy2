@@ -35,8 +35,8 @@ The package is written to `dist/`. Extracting the 25.12 SDK also requires `zstd`
 Run these commands from the directory containing the package. Replace `root@OpenWrt` with your router's SSH address and use the filename for your OpenWrt version.
 
 ```sh
-package=luci-app-dnscrypt-proxy2_1.3.0-1_aarch64_cortex-a53.ipk
-# For OpenWrt 25.12, use luci-app-dnscrypt-proxy2-1.3.0-r1_aarch64_cortex-a53.apk.
+package=luci-app-dnscrypt-proxy2_1.3.0-3_aarch64_cortex-a53.ipk
+# For OpenWrt 25.12, use luci-app-dnscrypt-proxy2-1.3.0-r3_aarch64_cortex-a53.apk.
 scp -O "$package" root@OpenWrt:/tmp/
 ssh root@OpenWrt
 ```
@@ -51,13 +51,13 @@ cd /etc/dnscrypt-proxy2 &&
 On OpenWrt 23.05, install the IPK.
 
 ```sh
-opkg install /tmp/luci-app-dnscrypt-proxy2_1.3.0-1_aarch64_cortex-a53.ipk
+opkg install /tmp/luci-app-dnscrypt-proxy2_1.3.0-3_aarch64_cortex-a53.ipk
 ```
 
 On OpenWrt 25.12, install the APK.
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-dnscrypt-proxy2-1.3.0-r1_aarch64_cortex-a53.apk
+apk add --allow-untrusted /tmp/luci-app-dnscrypt-proxy2-1.3.0-r3_aarch64_cortex-a53.apk
 ```
 
 Open or refresh **Services → DNSCrypt Proxy 2**. After applying changes, check all addresses under **Diagnostics** and verify DNS from a wired client.

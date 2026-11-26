@@ -130,7 +130,7 @@
 .dcp-bootstrap-input { display: flex; flex-wrap: wrap; align-items: end; gap: 0.55rem 0.8rem; }
 .dcp-bootstrap-input .dcp-field { flex: 0 1 34rem; }
 .dcp-toggle { display: flex; align-items: center; gap: 0.45rem; margin: 0; }
-.dcp-toggle input { margin: 0; }
+.dcp-toggle > input[type="checkbox"] { inset: auto; margin: 0; }
 
 .dcp-modal { display: grid; gap: 0.95rem; min-width: 0; }
 .dcp-modal p, .dcp-modal h4 { margin: 0; }

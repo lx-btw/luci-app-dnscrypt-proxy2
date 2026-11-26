@@ -1,5 +1,5 @@
 Package: luci-app-dnscrypt-proxy2
-Version: 1.3.0-1
+Version: 1.3.0-3
 Architecture: aarch64_cortex-a53
 Depends: libc, libgcc1, luci-base, rpcd, dnscrypt-proxy2
 Section: luci

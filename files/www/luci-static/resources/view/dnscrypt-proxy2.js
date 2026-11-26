@@ -183,7 +183,7 @@ return view.extend({
 
 		const header = element('section', { class: 'dcp-overview', 'aria-label': 'DNS service overview' }, [
 			element('div', { class: 'dcp-heading' }, [
-				element('h2', {}, ['DNSCrypt Proxy']),
+				element('h2', {}, ['DNSCrypt Proxy 2']),
 				element('div', { class: 'dcp-toolbar' }, [
 					button('Diagnostics', () => this.diagnostics(), { disabled: blocked }),
 					button('Restore previous', () => this.restorePreview(), {
