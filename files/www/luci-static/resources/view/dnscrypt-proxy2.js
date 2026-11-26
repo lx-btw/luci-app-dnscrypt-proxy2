@@ -63,13 +63,13 @@ function sameResolver(a, b) {
 	return a.name === b.name && a.stamp === b.stamp && a.source === b.source;
 }
 
-function bootstrapEndpoint(address) {
+function ipEndpoint(address, defaultPort) {
 	const ipv4 = /^(\d{1,3}(?:\.\d{1,3}){3})(?::(\d{1,5}))?$/.exec(address);
 	const ipv6 = /^\[([0-9a-f:.]+)\](?::(\d{1,5}))?$/i.exec(address) ||
 		(address.includes(':') && /^[0-9a-f:.]+$/i.test(address) ? [address, address] : null);
 	const match = ipv4 || ipv6;
 	const host = match && match[1];
-	const port = match && Number(match[2] || 53);
+	const port = match && Number(match[2] || defaultPort);
 	if (port > 0 && port <= 65535) {
 		if (ipv4 && host.split('.').every(part => String(Number(part)) === part && Number(part) <= 255))
 			return host + ':' + port;
@@ -77,7 +77,9 @@ function bootstrapEndpoint(address) {
 			try { return new URL('http://[' + host + ']/').hostname + ':' + port; } catch (_) {}
 		}
 	}
-	throw new Error('Enter IP addresses with an optional port. Put IPv6 in brackets when specifying a port.');
+	throw new Error(defaultPort ?
+		'Enter IP addresses with an optional port. Put IPv6 in brackets when specifying a port.' :
+		'Enter each DNS listen address as an IPv4 address and port or a bracketed IPv6 address and port.');
 }
 
 return view.extend({
@@ -102,6 +104,7 @@ return view.extend({
 		this.rows = state.rows;
 		this.original = JSON.stringify(this.rows);
 		this.appliedSettings = state.settings;
+		this.listenText = this.originalListen = state.settings.listen_addresses.join(', ');
 		this.bootstrapText = this.originalBootstrap = (state.settings.bootstrap_resolvers ?? [builtInBootstrap]).join(', ');
 		this.http3 = state.settings.http3;
 		const strategy = state.settings.lb_strategy;
@@ -125,8 +128,16 @@ return view.extend({
 				throw new Error('Enter a resolver count from 1 to 2147483647.');
 			settings.lb_strategy = 'p' + this.strategyCount;
 		}
+		if (this.listenText !== this.originalListen) {
+			const addresses = this.listenText.trim().split(/[\s,]+/).filter(Boolean)
+				.map(address => ipEndpoint(address, 0));
+			if (!addresses.length || addresses.length > 64) throw new Error('Enter 1 to 64 DNS listen addresses.');
+			if (new Set(addresses).size !== addresses.length) throw new Error('DNS listen addresses must be unique.');
+			settings.listen_addresses = addresses;
+		}
 		if (this.bootstrapText !== this.originalBootstrap) {
-			const addresses = this.bootstrapText.trim().split(/[\s,]+/).filter(Boolean).map(bootstrapEndpoint);
+			const addresses = this.bootstrapText.trim().split(/[\s,]+/).filter(Boolean)
+				.map(address => ipEndpoint(address, 53));
 			if (addresses.length > 64) throw new Error('Enter up to 64 bootstrap addresses.');
 			settings.bootstrap_resolvers = [...new Set(addresses)];
 		}
@@ -135,7 +146,7 @@ return view.extend({
 
 	hasChanges: function() {
 		return this.original !== JSON.stringify(this.rows) || this.bootstrapText !== this.originalBootstrap ||
-			this.http3 !== this.appliedSettings.http3 ||
+			this.listenText !== this.originalListen || this.http3 !== this.appliedSettings.http3 ||
 			(this.strategy === 'p<n>' ? 'p' + this.strategyCount : this.strategy) !== this.appliedSettings.lb_strategy;
 	},
 
@@ -260,6 +271,12 @@ return view.extend({
 	},
 
 	connectionSettings: function(blocked) {
+		const listen = element('input', { type: 'text', spellcheck: 'false', placeholder: '127.0.0.1:5353, [::1]:5353',
+			value: this.listenText, disabled: blocked || null, 'data-dcp-focus': 'listen',
+			'aria-describedby': 'dcp-listen-help', input: ev => {
+				this.listenText = ev.target.value;
+				this.updateActions();
+			} });
 		const strategy = element('select', { disabled: blocked || null, 'data-dcp-focus': 'strategy', change: ev => {
 			this.strategy = ev.target.value;
 			this.draw();
@@ -285,6 +302,14 @@ return view.extend({
 			change: ev => { this.http3 = ev.target.checked; this.updateActions(); } });
 		return element('section', { class: 'dcp-panel dcp-settings', 'aria-labelledby': 'dcp-settings-heading' }, [
 			element('h3', { id: 'dcp-settings-heading' }, ['Connection settings']),
+			element('div', { class: 'dcp-field' }, [
+				field('DNS listen addresses', listen),
+				element('small', { id: 'dcp-listen-help' }, [
+					'Separate addresses with commas or spaces and include a port for each. ' +
+					'If dnsmasq forwards to this proxy, add the new listener first, update the dnsmasq forwarder, ' +
+					'then remove the old listener.'
+				])
+			]),
 			element('div', { class: 'dcp-strategy' }, [
 				field('Load-balancing strategy', strategy, strategies[this.strategy] ||
 					'Value from the configuration. Choose a listed strategy to change it.'),
@@ -325,6 +350,7 @@ return view.extend({
 		const backup = this.backup;
 		const previous = backup.settings, current = this.appliedSettings;
 		const changes = [
+			['DNS listen addresses', current.listen_addresses.join(', ') || 'None', previous.listen_addresses.join(', ') || 'None'],
 			['Load-balancing strategy', current.lb_strategy, previous.lb_strategy],
 			['Bootstrap DNS servers', formatBootstrap(current.bootstrap_resolvers), formatBootstrap(previous.bootstrap_resolvers)],
 			['HTTP/3 for DoH', current.http3 ? 'On' : 'Off', previous.http3 ? 'On' : 'Off']
@@ -365,8 +391,11 @@ return view.extend({
 				const reply = await diagnose(domain.value.trim(), type.value);
 				const describe = item => item.code + ' · ' + (item.answers.join(', ') || 'No address records');
 				dom.content(result, [
-					element('p', {}, [reply.domain + ' · ' + reply.type + ' · dnscrypt-proxy (' + reply.address + ') · ' + describe(reply)]),
-					element('p', {}, ['dnsmasq (127.0.0.1:53) · ' + describe(reply.dnsmasq)]),
+					element('p', {}, [reply.domain + ' · ' + reply.type + ' · ' +
+						(reply.listeners.length ? 'DNSCrypt Proxy' : reply.code)]),
+					...reply.listeners.map(listener =>
+						element('p', {}, [listener.address + ' · ' + describe(listener)])),
+					element('p', {}, ['Router DNS (127.0.0.1:53) · ' + describe(reply.dnsmasq)]),
 					reply.dnsmasq.forwarders.length ? element('p', {}, ['Configured dnsmasq forwarders · ' +
 						reply.dnsmasq.forwarders.join(', ')]) : null
 				].filter(Boolean));

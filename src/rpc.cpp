@@ -18,6 +18,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <sstream>
 #include <thread>
 
@@ -140,29 +141,18 @@ static void run(const std::vector<string>& args, const WorkDir& work, int second
 }
 
 struct Socket {
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    Socket() {require(fd >= 0, "Could not open DNS socket.");}
+    int fd;
+    explicit Socket(int family) : fd(socket(family, SOCK_DGRAM | SOCK_CLOEXEC, 0)) {
+        require(fd >= 0, "Could not open DNS socket.");
+    }
     ~Socket() {close(fd);}
 };
 
-static sockaddr_in endpoint(const string& address) {
-    auto colon = address.rfind(':');
-    sockaddr_in dst{};
-    require(colon != string::npos && colon + 1 < address.size(), "Expected a loopback IPv4 address and port.");
-    string port = address.substr(colon + 1);
-    require(port.find_first_not_of("0123456789") == string::npos, "Invalid listen port.");
-    unsigned long n = std::stoul(port);
-    require(n > 0 && n <= 65535 && inet_pton(AF_INET, address.substr(0, colon).c_str(), &dst.sin_addr) == 1
-            && (ntohl(dst.sin_addr.s_addr) >> 24) == 127, "Expected a loopback IPv4 listener.");
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(n);
-    return dst;
-}
-
 static int unused_port() {
-    Socket sock;
-    auto addr = endpoint("127.0.0.1:1");
-    addr.sin_port = 0;
+    Socket sock(AF_INET);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     socklen_t len = sizeof(addr);
     require(bind(sock.fd, reinterpret_cast<sockaddr*>(&addr), len) == 0 &&
             getsockname(sock.fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0, "Cannot allocate a test port.");
@@ -208,11 +198,18 @@ struct DnsReply {
     Json addresses = Json::array();
 };
 
-static DnsReply lookup(const sockaddr_in& addr, const string& domain, bool ipv6 = false, int timeout = 700) {
+static DnsReply lookup(DnsEndpoint target, const string& domain, bool ipv6 = false, int timeout = 700) {
     auto query = dns_question(domain, ipv6);
     require(getrandom(query.data(), 2, 0) == 2, "Cannot allocate DNS query ID.");
-    Socket sock;
-    if (connect(sock.fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+    if (target.addr.ss_family == AF_INET) {
+        auto& addr = reinterpret_cast<sockaddr_in&>(target.addr);
+        if (addr.sin_addr.s_addr == INADDR_ANY) addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else {
+        auto& addr = reinterpret_cast<sockaddr_in6&>(target.addr);
+        if (IN6_IS_ADDR_UNSPECIFIED(&addr.sin6_addr)) addr.sin6_addr = in6addr_loopback;
+    }
+    Socket sock(target.addr.ss_family);
+    if (connect(sock.fd, reinterpret_cast<const sockaddr*>(&target.addr), target.size) != 0 ||
         send(sock.fd, query.data(), query.size(), 0) != static_cast<ssize_t>(query.size())) return {};
     pollfd p{sock.fd, POLLIN, 0};
     if (poll(&p, 1, timeout) <= 0) return {};
@@ -241,10 +238,66 @@ static DnsReply lookup(const sockaddr_in& addr, const string& domain, bool ipv6 
     return reply;
 }
 
-static string listen_address(const toml::table& cfg) {
-    auto address = cfg["listen_addresses"][0].value<string>();
-    require(address.has_value(), "No local DNS listener configured.");
-    return *address;
+static Json service_instances(const WorkDir& work) {
+    run({"/bin/ubus", "call", "service", "list", R"({"name":"dnscrypt-proxy"})"}, work, 2);
+    const auto services = Json::parse(read_file(work.path + "/out"));
+    return services.value("dnscrypt-proxy", Json::object()).value("instances", Json::object());
+}
+
+// A DNS reply alone cannot distinguish the proxy from a service already using the new port.
+static std::set<string> service_listeners(const Json& instances) {
+    std::set<string> inodes, listeners;
+    for (const auto& instance : instances) {
+        const int pid = instance.value("pid", 0);
+        if (pid <= 1 || !instance.value("running", false)) continue;
+        std::error_code error;
+        fs::directory_iterator fd("/proc/" + std::to_string(pid) + "/fd", error), end;
+        for (; !error && fd != end; fd.increment(error)) {
+            std::error_code link_error;
+            auto target = fs::read_symlink(fd->path(), link_error).string();
+            if (target.rfind("socket:[", 0) == 0) inodes.insert(target.substr(8, target.size() - 9));
+        }
+    }
+    if (inodes.empty()) return listeners;
+    for (auto table : {"/proc/net/tcp", "/proc/net/tcp6"}) {
+        std::ifstream sockets(table);
+        for (string line; std::getline(sockets, line);) {
+            std::istringstream fields(line);
+            string ignored, address, state, inode;
+            if (fields >> ignored >> address >> ignored >> state >> ignored >> ignored >> ignored
+                       >> ignored >> ignored >> inode && state == "0A" && inodes.count(inode))
+                listeners.insert(address);
+        }
+    }
+    return listeners;
+}
+
+static string listener_key(const DnsEndpoint& endpoint) {
+    std::ostringstream key;
+    key << std::uppercase << std::hex << std::setfill('0');
+    unsigned port;
+    if (endpoint.addr.ss_family == AF_INET) {
+        const auto& addr = reinterpret_cast<const sockaddr_in&>(endpoint.addr);
+        key << std::setw(8) << addr.sin_addr.s_addr;
+        port = ntohs(addr.sin_port);
+    } else {
+        const auto& addr = reinterpret_cast<const sockaddr_in6&>(endpoint.addr);
+        for (size_t offset = 0; offset < sizeof(addr.sin6_addr); offset += sizeof(uint32_t)) {
+            uint32_t word;
+            memcpy(&word, addr.sin6_addr.s6_addr + offset, sizeof(word));
+            key << std::setw(8) << word;
+        }
+        port = ntohs(addr.sin6_port);
+    }
+    key << ':' << std::setw(4) << port;
+    return key.str();
+}
+
+static bool is_listening(const std::set<string>& listeners, const DnsEndpoint& target) {
+    const auto key = listener_key(target);
+    // Older dnscrypt-proxy versions can bind 0.0.0.0 using a dual-stack socket.
+    return listeners.count(key) ||
+        (key.rfind("00000000:", 0) == 0 && listeners.count(string(24, '0') + key));
 }
 
 static Json describe_reply(const DnsReply& reply) {
@@ -259,18 +312,30 @@ static Json diagnose(const Json& req, const WorkDir& work, bool detailed) {
     const string type = detailed ? req.at("type").get<string>() : "A";
     require(type == "A" || type == "AAAA", "Select A or AAAA.");
     Json result = {{"domain", domain}, {"type", type}, {"running", nullptr}};
+    std::set<string> listeners;
     try {
-        run({"/bin/ubus", "call", "service", "list", R"({"name":"dnscrypt-proxy"})"}, work, 2);
-        const auto services = Json::parse(read_file(work.path + "/out"));
-        const auto instances = services.value("dnscrypt-proxy", Json::object()).value("instances", Json::object());
+        const auto instances = service_instances(work);
         result["running"] = std::any_of(instances.begin(), instances.end(),
             [](const Json& instance) { return instance.value("running", false); });
+        listeners = service_listeners(instances);
     } catch (const std::exception&) {}
-    const string address = listen_address(toml::parse(read_file(config)));
-    result["address"] = address;
-    result.update(describe_reply(lookup(endpoint(address), domain, type == "AAAA", 2200)));
+    const auto addresses = listen_addresses(toml::parse(read_file(config)));
+    Json checks = Json::array();
+    const int timeout = std::min(2200, 4400 / std::max(1, int(addresses.size())));
+    for (const string address : addresses) {
+        const auto target = dns_endpoint(address);
+        const bool bound = is_listening(listeners, target);
+        Json check = describe_reply(bound ? lookup(target, domain, type == "AAAA", timeout) : DnsReply{});
+        if (!bound) check["code"] = "Proxy is not listening";
+        check["address"] = address;
+        if (checks.empty()) result.update(check);
+        checks.push_back(std::move(check));
+        if (!detailed) break;
+    }
+    if (checks.empty()) result.update({{"code", "No DNS listener configured"}, {"ok", false}});
     if (detailed) {
-        Json local = describe_reply(lookup(endpoint("127.0.0.1:53"), domain, type == "AAAA", 2200));
+        result["listeners"] = std::move(checks);
+        Json local = describe_reply(lookup(dns_endpoint("127.0.0.1:53"), domain, type == "AAAA", 2200));
         local["forwarders"] = Json::array();
         try {
             run({"/sbin/uci", "-q", "show", "dhcp"}, work, 2);
@@ -311,7 +376,7 @@ static Json diagnose(const Json& req, const WorkDir& work, bool detailed) {
     return result;
 }
 
-static void probe(const sockaddr_in& addr, Child* child = nullptr, const string& error_file = "") {
+static void probe(const DnsEndpoint& addr, Child* child, const string& error_file) {
     auto deadline = Clock::now() + 18s;
     do {
         if (child && child->ended()) throw std::runtime_error("Test proxy exited. " + log_tail(error_file));
@@ -321,6 +386,30 @@ static void probe(const sockaddr_in& addr, Child* child = nullptr, const string&
     } while (Clock::now() < deadline);
     throw std::runtime_error("No A answer for example.com within 18 seconds." +
                              (error_file.empty() ? "" : " " + log_tail(error_file)));
+}
+
+static void probe_listeners(const Json& addresses, const WorkDir& work) {
+    std::vector<std::pair<string, DnsEndpoint>> pending;
+    for (const string address : addresses) {
+        auto target = dns_endpoint(address);
+        pending.emplace_back(address, target);
+    }
+    require(!pending.empty(), "No DNS listen addresses are configured.");
+    const auto deadline = Clock::now() + 18s;
+    do {
+        const auto listeners = service_listeners(service_instances(work));
+        pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const auto& entry) {
+            const auto timeout = std::min(700, int(std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - Clock::now()).count()));
+            if (timeout <= 0 || !is_listening(listeners, entry.second)) return false;
+            const auto reply = lookup(entry.second, default_domain, false, timeout);
+            return reply.code == 0 && !reply.addresses.empty();
+        }), pending.end());
+        if (pending.empty()) return;
+        std::this_thread::sleep_for(250ms);
+    } while (Clock::now() < deadline);
+    throw std::runtime_error("No A answer from dnscrypt-proxy on " + pending.front().first +
+                             " for example.com within 18 seconds.");
 }
 
 static void collect_test_metrics(Json& result, const WorkDir& work, const string& name) {
@@ -370,7 +459,7 @@ static Json test(const Json& row, const WorkDir& work) {
     Child child({proxy, "-config", path}, work.path + "/out", work.path + "/err");
     Json result;
     try {
-        probe(endpoint("127.0.0.1:" + std::to_string(port)), &child, work.path + "/err");
+        probe(dns_endpoint("127.0.0.1:" + std::to_string(port)), &child, work.path + "/err");
         result = {{"ok", true}, {"message", "DNS query succeeded via " + name + "."}};
     } catch (const std::exception& error) {
         result = {{"ok", false}, {"message", error.what()}};
@@ -388,8 +477,10 @@ static Json apply_changes(const Json& req, const WorkDir& work, bool restore) {
                          "The backup changed. Reload before restoring.");
     string next = restore ? previous : edit_config(old, req.at("rows"), req.value("settings", Json::object()));
     if (old == next) return {{"ok", true}, {"message", "Configuration already matches."}};
-    auto addr = endpoint(listen_address(toml::parse(next)));
-    auto old_addr = endpoint(listen_address(toml::parse(old)));
+    const auto next_addresses = listen_addresses(toml::parse(next));
+    require(!next_addresses.empty(), "Configure at least one DNS listen address to apply changes.");
+    for (const string address : next_addresses) dns_endpoint(address);
+    const auto old_addresses = listen_addresses(toml::parse(old));
     // Relative lists and keys are resolved from the candidate file's directory.
     TempFile candidate(config + ".candidate-XXXXXX");
     candidate.write_all(next);
@@ -400,7 +491,7 @@ static Json apply_changes(const Json& req, const WorkDir& work, bool restore) {
     require(rename(candidate.path.c_str(), config.c_str()) == 0, "Cannot install candidate configuration.");
     try {
         run({service, "restart"}, work, 20);
-        probe(addr);
+        probe_listeners(next_addresses, work);
         return {{"ok", true}, {"message", restore ? "Backup restored. The DNS check passed." :
                                                   "Configuration applied. The DNS check passed."}};
     } catch (const std::exception& e) {
@@ -409,9 +500,10 @@ static Json apply_changes(const Json& req, const WorkDir& work, bool restore) {
             require(read_file(config) == next, "The file was edited externally during apply.");
             atomic_write(config, old);
             run({service, "restart"}, work, 20);
-            probe(old_addr);
+            if (!old_addresses.empty()) probe_listeners(old_addresses, work);
             if (had_backup) atomic_write(backup, previous);
-            return {{"ok", false}, {"message", cause + " Previous configuration restored. The DNS check passed."}};
+            return {{"ok", false}, {"message", cause + " Previous configuration restored." +
+                (old_addresses.empty() ? " It has no plain DNS listeners to check." : " The DNS check passed.")}};
         } catch (const std::exception& rollback) {
             return {{"ok", false}, {"message", cause + " Recovery needs attention: " + rollback.what()}};
         }

@@ -54,6 +54,13 @@ const assert = require('node:assert/strict');
         assert.equal(await button('Save & Apply').isDisabled(), true);
 
         const bootstrap = page.getByLabel('Bootstrap DNS servers');
+        const listen = page.getByLabel('DNS listen addresses', { exact: true });
+        const initialListen = await listen.inputValue();
+        await listen.clear();
+        assert.equal(await button('Save & Apply').isDisabled(), true);
+        await listen.fill('[::1]:65536');
+        assert.equal(await button('Save & Apply').isDisabled(), true);
+        await listen.fill(initialListen);
         const strategy = page.getByLabel('Load-balancing strategy');
         const http3 = page.getByLabel('Enable HTTP/3 for DoH');
         const initialSettings = [await strategy.inputValue(), await bootstrap.inputValue(), await http3.isChecked()];
@@ -76,10 +83,12 @@ const assert = require('node:assert/strict');
         await bootstrap.fill('broken.example:53');
         assert.equal(await button('Save & Apply').isDisabled(), true);
         await bootstrap.fill('8.8.8.8, [2001:db8::53]:5353');
+        await listen.fill('127.0.0.1:5353, [::1]:5353');
         assert.equal(await button('Save & Apply').isEnabled(), true);
         page.once('dialog', dialog => dialog.accept());
         await button('Discard changes').click();
         await button('Refresh').waitFor();
+        assert.equal(await listen.inputValue(), initialListen);
         assert.deepEqual([await strategy.inputValue(), await bootstrap.inputValue(), await http3.isChecked()], initialSettings);
 
         await page.setViewportSize({ width: 390, height: 844 });
@@ -96,7 +105,7 @@ const assert = require('node:assert/strict');
         await page.getByRole('combobox', {name:'Record type', exact:true}).selectOption('AAAA');
         await button('Run lookup').click();
         await page.getByText(/diagnostics\.example · AAAA ·/).waitFor();
-        await page.getByText(/dnsmasq \(127\.0\.0\.1:53\)/).waitFor();
+        await page.getByText(/Router DNS \(127\.0\.0\.1:53\)/).waitFor();
         await button('Close').click();
         console.log('Browser draft workflow passed');
     } finally { await browser.close(); }

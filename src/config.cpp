@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <cctype>
 #include <charconv>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <set>
@@ -160,6 +161,45 @@ static bool valid_name(const string& name) {
         && std::none_of(name.begin(), name.end(), [](unsigned char c) {return c < 32 || c == 127;});
 }
 
+DnsEndpoint dns_endpoint(const string& address) {
+    const string error = "Use an IPv4 address and port or a bracketed IPv6 address and port.";
+    const auto colon = address.rfind(':');
+    require(colon != string::npos && colon > 0, error);
+    unsigned port = 0;
+    const auto end = address.data() + address.size();
+    const auto parsed = std::from_chars(address.data() + colon + 1, end, port);
+    require(parsed.ec == std::errc{} && parsed.ptr == end && port > 0 && port <= 65535,
+            "Use a port from 1 to 65535 for each listen address.");
+    const string host = address.substr(0, colon);
+    require(host.find('\0') == string::npos, error);
+    DnsEndpoint endpoint;
+    if (host.front() == '[' && host.back() == ']') {
+        sockaddr_in6 addr{};
+        addr.sin6_family = AF_INET6;
+        addr.sin6_port = htons(port);
+        require(inet_pton(AF_INET6, host.substr(1, host.size() - 2).c_str(), &addr.sin6_addr) == 1, error);
+        std::memcpy(&endpoint.addr, &addr, sizeof(addr));
+        endpoint.size = sizeof(addr);
+    } else {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        require(inet_pton(AF_INET, host.c_str(), &addr.sin_addr) == 1, error);
+        std::memcpy(&endpoint.addr, &addr, sizeof(addr));
+        endpoint.size = sizeof(addr);
+    }
+    return endpoint;
+}
+
+Json listen_addresses(const toml::table& cfg) {
+    auto node = cfg.get("listen_addresses");
+    if (!node) return Json::array({"127.0.0.1:53"});
+    require(node->is_array(), "Expected a list of listen addresses.");
+    Json addresses = Json::array();
+    for (const auto& entry : *node->as_array()) addresses.push_back(entry.value<string>().value());
+    return addresses;
+}
+
 Json proxy_settings(const toml::table& cfg) {
     string strategy = cfg["lb_strategy"].value_or(string("p2"));
     std::transform(strategy.begin(), strategy.end(), strategy.begin(),
@@ -170,7 +210,8 @@ Json proxy_settings(const toml::table& cfg) {
         for (const auto& entry : *list) bootstrap.push_back(entry.value<string>().value());
     }
     return {{"lb_strategy", strategy.empty() ? "p2" : strategy},
-            {"http3", cfg["http3"].value_or(false)}, {"bootstrap_resolvers", bootstrap}};
+            {"http3", cfg["http3"].value_or(false)}, {"bootstrap_resolvers", bootstrap},
+            {"listen_addresses", listen_addresses(cfg)}};
 }
 
 static void validate_strategy(const string& strategy) {
@@ -230,6 +271,18 @@ string edit_config(const string& original, const Json& rows, const Json& setting
                 auto strategy = value.get<string>();
                 validate_strategy(strategy);
                 set_root(key, toml::value(strategy));
+            } else if (key == "listen_addresses") {
+                require(value.is_array() && !value.empty() && value.size() <= 64,
+                        "Enter 1 to 64 DNS listen addresses.");
+                toml::array addresses;
+                std::set<string> unique;
+                for (const auto& item : value) {
+                    const auto address = item.get<string>();
+                    dns_endpoint(address);
+                    require(unique.insert(address).second, "DNS listen addresses must be unique.");
+                    addresses.push_back(address);
+                }
+                set_root(key, std::move(addresses));
             } else {
                 require(value.is_array() && value.size() <= 64, "Enter up to 64 bootstrap addresses.");
                 toml::array servers;

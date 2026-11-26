@@ -42,10 +42,11 @@ int main() {
     assert(next.find(empty) != string::npos);
     const auto defaults = proxy_settings(toml::parse(empty));
     assert(defaults["bootstrap_resolvers"].is_null() && defaults["lb_strategy"] == "p2" && defaults["http3"] == false);
+    assert(defaults["listen_addresses"] == Json::array({"127.0.0.1:53"}));
     const auto disabled = edit_config(empty, Json::array(), {{"bootstrap_resolvers", Json::array()}});
     assert(proxy_settings(toml::parse(disabled))["bootstrap_resolvers"] == Json::array());
     assert(disabled.find(empty) != string::npos);
-    assert(edit_config(original, resolver_rows(toml::parse(original), original), defaults) == original);
+    assert(edit_config(original, resolver_rows(toml::parse(original), original), proxy_settings(toml::parse(original))) == original);
     const Json connection = {{"lb_strategy", "p3"}, {"http3", true},
         {"bootstrap_resolvers", {"8.8.8.8:53", "[2001:db8::1]:54"}}};
     const string custom = "# settings\nbootstrap_resolvers = ['1.1.1.1:53'] # keep this comment\n"
@@ -53,11 +54,28 @@ int main() {
     const auto custom_rows = resolver_rows(toml::parse(custom), custom);
     const auto updated = edit_config(custom, custom_rows, connection);
     assert(updated.find(" # keep this comment\nignore_system_dns = true\n" + original) != string::npos);
-    assert(proxy_settings(toml::parse(updated)) == connection);
+    auto expected = connection;
+    expected["listen_addresses"] = {"127.0.0.53:53"};
+    assert(proxy_settings(toml::parse(updated)) == expected);
     assert(edit_config(updated, custom_rows, connection) == updated);
     const auto cleared = edit_config(updated, custom_rows, {{"bootstrap_resolvers", Json::array()}});
     assert(toml::parse(cleared)["bootstrap_resolvers"].as_array()->empty());
-    assert(proxy_settings(toml::parse(edit_config(empty, Json::array(), connection))) == connection);
+    expected["listen_addresses"] = defaults["listen_addresses"];
+    assert(proxy_settings(toml::parse(edit_config(empty, Json::array(), connection))) == expected);
+    const Json listeners = {"127.0.0.1:5353", "[::1]:5353", "192.0.2.1:53"};
+    const auto moved = edit_config(updated, custom_rows, {{"listen_addresses", listeners}});
+    assert(proxy_settings(toml::parse(moved))["listen_addresses"] == listeners);
+    assert(moved.find("[sources.relays]\n# keep\n") != string::npos);
+    assert(moved.find("ignore_system_dns = true\n") != string::npos);
+    for (const Json& invalid : {Json::array(), Json::array({"127.0.0.1"}),
+                                Json::array({"127.0.0.1:0"}), Json::array({"127.0.0.1:65536"}),
+                                Json::array({"::1:53"}), Json::array({"localhost:53"}),
+                                Json::array({"127.0.0.1:53", "127.0.0.1:53"})}) {
+        try {
+            edit_config(custom, custom_rows, {{"listen_addresses", invalid}});
+            assert(false);
+        } catch (std::runtime_error&) {}
+    }
     for (const auto& invalid : {"localhost:53", "8.8.8.8", "[2001:db8::1]", "[2001:db8::1]:65536"}) {
         try {
             edit_config(custom, custom_rows, {{"bootstrap_resolvers", Json::array({invalid})}});
