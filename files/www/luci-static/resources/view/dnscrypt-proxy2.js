@@ -17,6 +17,7 @@ const read = method('read', []), status = method('status', []);
 const overview = method('overview', []), diagnose = method('diagnose', ['domain', 'type']);
 const test = method('test', ['row']), testAll = method('test_all', ['rows']);
 const apply = method('apply', ['revision', 'rows', 'settings']), restore = method('restore', ['revision', 'backup_revision']);
+const serviceAction = method('service_action', ['action']);
 const builtInBootstrap = '9.9.9.9:53';
 const packageBootstrap = '9.9.9.11:53, 8.8.8.8:53';
 const strategies = {
@@ -177,7 +178,7 @@ return view.extend({
 		const health = this.health || {};
 		const running = !this.health ? 'Checking…' :
 			health.running === true ? 'Running' : health.running === false ? 'Stopped' : 'Status unavailable';
-		const check = !this.health ? 'Checking…' : health.ok ? 'DNS responding' :
+		const check = !this.health ? 'Checking…' : health.running === false ? 'Inactive' : health.ok ? 'DNS responding' :
 			health.code ? 'DNS · ' + (health.code === 'NOERROR' ? 'No A records' : health.code) : 'DNS check unavailable';
 
 		const header = element('section', { class: 'dcp-overview', 'aria-label': 'DNS service overview' }, [
@@ -199,6 +200,22 @@ return view.extend({
 					element('strong', {}, [check]), health.address ? element('small', {}, [health.address]) : null]),
 				element('div', {}, [element('span', { class: 'dcp-card-label' }, ['Applied selection']),
 					element('strong', {}, [formatSelection(this.enabled)])])
+			]),
+			element('div', { class: 'dcp-service-controls' }, [
+				element('div', { class: 'dcp-toolbar', role: 'group', 'aria-label': 'Service controls' }, [
+					button('Start', () => this.start(serviceAction, ['start'], 'Starting DNSCrypt Proxy…'),
+						{ disabled: blocked || health.running !== false }),
+					button('Restart', () => this.start(serviceAction, ['restart'], 'Restarting DNSCrypt Proxy…'),
+						{ disabled: blocked || health.running !== true }),
+					button('Stop', () => this.confirmStop(), { style: 'danger', disabled: blocked || health.running !== true })
+				]),
+				element('label', { class: 'dcp-toggle' }, [
+					element('input', { type: 'checkbox', role: 'switch', checked: health.boot_enabled === true || null,
+						disabled: blocked || typeof health.boot_enabled !== 'boolean' || null,
+						change: ev => this.start(serviceAction, [ev.target.checked ? 'enable' : 'disable'],
+							'Updating start on boot…') }),
+					'Start on boot' + (this.health && typeof health.boot_enabled !== 'boolean' ? ' (unavailable)' : '')
+				])
 			])
 		]);
 
@@ -343,6 +360,21 @@ return view.extend({
 			this.refreshHealth();
 			if (state.job.running) this.watch(state.job);
 		} catch (error) { this.showError(error); }
+	},
+
+	confirmStop: function() {
+		const cancel = button('Cancel', ui.hideModal);
+		ui.showModal('Stop DNSCrypt Proxy?', [element('div', { class: 'dcp-modal' }, [
+			element('p', {}, ['If dnsmasq forwards all external DNS queries to DNSCrypt Proxy, clients may lose access to external DNS until the service starts again.']),
+			element('div', { class: 'right dcp-toolbar' }, [
+				cancel,
+				button('Stop service', () => {
+					ui.hideModal();
+					this.start(serviceAction, ['stop'], 'Stopping DNSCrypt Proxy…');
+				}, { style: 'danger' })
+			])
+		])]);
+		cancel.focus();
 	},
 
 	restorePreview: function() {
@@ -562,13 +594,17 @@ return view.extend({
 			}
 			this.message = result.message;
 			this.outcome = result.ok ? 'success' : 'error';
-			const state = await read();
-			if (job.method === 'apply' || job.method === 'restore') {
-				if (result.ok) this.install(state);
-				else this.backup = state.backup;
-				this.refreshHealth();
+			if (job.method === 'service_action') {
+				await this.refreshHealth();
 			} else {
-				this.tests = state.tests;
+				const state = await read();
+				if (job.method === 'apply' || job.method === 'restore') {
+					if (result.ok) this.install(state);
+					else this.backup = state.backup;
+					await this.refreshHealth();
+				} else {
+					this.tests = state.tests;
+				}
 			}
 		} catch (error) { this.showError(error); }
 		finally { this.busy = false; this.draw(); }

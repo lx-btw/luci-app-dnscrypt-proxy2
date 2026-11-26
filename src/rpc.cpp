@@ -129,14 +129,19 @@ static string log_tail(const string& path) {
     return line.substr(0, 400);
 }
 
-static void run(const std::vector<string>& args, const WorkDir& work, int seconds) {
+static int command_status(const std::vector<string>& args, const WorkDir& work, int seconds) {
     Child child(args, work.path + "/out", work.path + "/err");
     auto deadline = Clock::now() + std::chrono::seconds(seconds);
     while (!child.ended()) {
         require(Clock::now() < deadline, "Command timed out: " + fs::path(args[0]).filename().string());
         std::this_thread::sleep_for(60ms);
     }
-    require(WIFEXITED(child.status) && WEXITSTATUS(child.status) == 0,
+    return WIFEXITED(child.status) ? WEXITSTATUS(child.status) : -1;
+}
+
+static void run(const std::vector<string>& args, const WorkDir& work, int seconds) {
+    const int status = command_status(args, work, seconds);
+    require(status == 0,
             "Command failed: " + fs::path(args[0]).filename().string() + ". " + log_tail(work.path + "/err"));
 }
 
@@ -244,6 +249,17 @@ static Json service_instances(const WorkDir& work) {
     return services.value("dnscrypt-proxy", Json::object()).value("instances", Json::object());
 }
 
+static bool service_running(const Json& instances) {
+    return std::any_of(instances.begin(), instances.end(),
+        [](const Json& instance) { return instance.value("running", false); });
+}
+
+static bool boot_enabled(const WorkDir& work) {
+    const int status = command_status({service, "enabled"}, work, 2);
+    require(status == 0 || status == 1, "Cannot check whether DNSCrypt Proxy starts on boot.");
+    return status == 0;
+}
+
 // A DNS reply alone cannot distinguish the proxy from a service already using the new port.
 static std::set<string> service_listeners(const Json& instances) {
     std::set<string> inodes, listeners;
@@ -312,11 +328,15 @@ static Json diagnose(const Json& req, const WorkDir& work, bool detailed) {
     const string type = detailed ? req.at("type").get<string>() : "A";
     require(type == "A" || type == "AAAA", "Select A or AAAA.");
     Json result = {{"domain", domain}, {"type", type}, {"running", nullptr}};
+    if (!detailed) {
+        result["boot_enabled"] = nullptr;
+        try { result["boot_enabled"] = boot_enabled(work); }
+        catch (const std::exception&) {}
+    }
     std::set<string> listeners;
     try {
         const auto instances = service_instances(work);
-        result["running"] = std::any_of(instances.begin(), instances.end(),
-            [](const Json& instance) { return instance.value("running", false); });
+        result["running"] = service_running(instances);
         listeners = service_listeners(instances);
     } catch (const std::exception&) {}
     const auto addresses = listen_addresses(toml::parse(read_file(config)));
@@ -410,6 +430,33 @@ static void probe_listeners(const Json& addresses, const WorkDir& work) {
     } while (Clock::now() < deadline);
     throw std::runtime_error("No A answer from dnscrypt-proxy on " + pending.front().first +
                              " for example.com within 18 seconds.");
+}
+
+static string control_service(const string& action, const WorkDir& work) {
+    run({service, action}, work, 20);
+    if (action == "enable" || action == "disable") {
+        const bool enabled = action == "enable";
+        require(boot_enabled(work) == enabled, "Could not confirm the start-on-boot setting.");
+        return enabled ? "Start on boot enabled." : "Start on boot disabled.";
+    }
+
+    const bool running = action != "stop";
+    const auto deadline = Clock::now() + 5s;
+    while (service_running(service_instances(work)) != running) {
+        require(Clock::now() < deadline, running ? "DNSCrypt Proxy did not start." : "DNSCrypt Proxy did not stop.");
+        std::this_thread::sleep_for(250ms);
+    }
+    if (!running) return "DNSCrypt Proxy stopped.";
+
+    const string message = action == "restart" ? "DNSCrypt Proxy restarted." : "DNSCrypt Proxy started.";
+    try {
+        const auto addresses = listen_addresses(toml::parse(read_file(config)));
+        if (addresses.empty()) return message;
+        probe_listeners(addresses, work);
+        return message + " The DNS check passed.";
+    } catch (const std::exception& error) {
+        throw std::runtime_error(message + " DNS check failed. " + error.what());
+    }
 }
 
 static void collect_test_metrics(Json& result, const WorkDir& work, const string& name) {
@@ -614,6 +661,8 @@ static Json start(const string& method, const Json& req) {
         WorkDir work;
         if (method == "test" || method == "test_all")
             run_tests(method == "test" ? Json::array({req.at("row")}) : req.at("rows"), work, status);
+        else if (method == "service_action")
+            status.update({{"ok", true}, {"message", control_service(req.at("action"), work)}});
         else
             status.update(apply_changes(req, work, method == "restore"));
     } catch (const std::exception& e) {
@@ -634,7 +683,7 @@ int main(int argc, char** argv) {
                       {"apply", {{"revision", ""}, {"rows", Json::array()}, {"settings", Json::object()}}},
                       {"test_all", {{"rows", Json::array()}}},
                       {"overview", Json::object()}, {"diagnose", {{"domain", ""}, {"type", ""}}},
-                      {"restore", {{"revision", ""}, {"backup_revision", ""}}}};
+                      {"restore", {{"revision", ""}, {"backup_revision", ""}}}, {"service_action", {{"action", ""}}}};
         } else {
             require(argc == 3 && string(argv[1]) == "call", "Invalid RPC invocation.");
             string method(argv[2]);
@@ -646,9 +695,15 @@ int main(int argc, char** argv) {
                 result = diagnose(method == "diagnose" ? Json::parse(std::cin) : Json::object(),
                                   work, method == "diagnose");
             } else {
-                require(method == "apply" || method == "test" || method == "test_all" || method == "restore",
-                        "Unknown RPC method.");
-                result = start(method, Json::parse(std::cin));
+                require(method == "apply" || method == "test" || method == "test_all" || method == "restore" ||
+                        method == "service_action", "Unknown RPC method.");
+                const auto request = Json::parse(std::cin);
+                if (method == "service_action") {
+                    const string action = request.at("action");
+                    require(action == "start" || action == "restart" || action == "stop" || action == "enable" ||
+                            action == "disable", "Unknown service action.");
+                }
+                result = start(method, request);
             }
         }
         std::cout << result.dump(-1, ' ', false, Json::error_handler_t::replace) << std::endl;

@@ -1,6 +1,6 @@
 # LuCI DNSCrypt Proxy
 
-Manage and test DNSCrypt and DoH resolvers in **Services → DNSCrypt Proxy 2**. The app accepts DNS stamps, generates DoH stamps from URLs, and configures DNS listeners, load balancing, bootstrap DNS, and HTTP/3. It checks DNS after applying changes and rolls back if the check fails.
+Manage and test DNSCrypt and DoH resolvers in **Services → DNSCrypt Proxy 2**. The app accepts DNS stamps, generates DoH stamps from URLs, and configures DNS listeners, load balancing, bootstrap DNS, and HTTP/3. It checks DNS after applying changes and rolls back if the check fails. You can also start, restart, stop, and toggle autostart for the service.
 
 The packages target `mediatek/filogic` (`aarch64_cortex-a53`). Use the IPK for OpenWrt 23.05 and the APK for OpenWrt 25.12. The app uses the DNSCrypt Proxy listeners configured in `listen_addresses`.
 
@@ -35,8 +35,8 @@ The package is written to `dist/`. Extracting the 25.12 SDK also requires `zstd`
 Run these commands from the directory containing the package. Replace `root@OpenWrt` with your router's SSH address and use the filename for your OpenWrt version.
 
 ```sh
-package=luci-app-dnscrypt-proxy2_1.2.3-1_aarch64_cortex-a53.ipk
-# For OpenWrt 25.12, use luci-app-dnscrypt-proxy2-1.2.3-r1_aarch64_cortex-a53.apk.
+package=luci-app-dnscrypt-proxy2_1.3.0-1_aarch64_cortex-a53.ipk
+# For OpenWrt 25.12, use luci-app-dnscrypt-proxy2-1.3.0-r1_aarch64_cortex-a53.apk.
 scp -O "$package" root@OpenWrt:/tmp/
 ssh root@OpenWrt
 ```
@@ -51,13 +51,13 @@ cd /etc/dnscrypt-proxy2 &&
 On OpenWrt 23.05, install the IPK.
 
 ```sh
-opkg install /tmp/luci-app-dnscrypt-proxy2_1.2.3-1_aarch64_cortex-a53.ipk
+opkg install /tmp/luci-app-dnscrypt-proxy2_1.3.0-1_aarch64_cortex-a53.ipk
 ```
 
 On OpenWrt 25.12, install the APK.
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-dnscrypt-proxy2-1.2.3-r1_aarch64_cortex-a53.apk
+apk add --allow-untrusted /tmp/luci-app-dnscrypt-proxy2-1.3.0-r1_aarch64_cortex-a53.apk
 ```
 
 Open or refresh **Services → DNSCrypt Proxy 2**. After applying changes, check all addresses under **Diagnostics** and verify DNS from a wired client.

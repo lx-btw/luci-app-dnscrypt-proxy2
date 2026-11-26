@@ -1,4 +1,4 @@
-// Run against an authenticated disposable LuCI fixture. Exercises drafts without applying them.
+// Run against an authenticated disposable LuCI fixture. Restarts the service and leaves the configuration intact.
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 
@@ -22,8 +22,19 @@ const assert = require('node:assert/strict');
         }
         const button = name => page.getByRole('button', {name, exact: true});
         await button('Add resolver').waitFor();
-        const count = await page.locator('.dcp input[type="checkbox"]').count();
+        const resolverBoxes = page.locator('.dcp-table input[type="checkbox"]');
+        const count = await resolverBoxes.count();
         assert.equal(await button('Save & Apply').isDisabled(), true);
+        await page.getByText('Running', {exact:true}).waitFor();
+        assert.equal(await button('Start').isDisabled(), true);
+        assert.equal(await button('Restart').isEnabled(), true);
+        assert.equal(await page.getByRole('switch', {name:'Start on boot', exact:true}).isEnabled(), true);
+        await button('Stop').click();
+        await page.getByText('Stop DNSCrypt Proxy?', {exact:true}).waitFor();
+        await page.getByText(/clients may lose access to external DNS/).waitFor();
+        await button('Cancel').click();
+        assert.equal(await button('Stop service').isVisible(), false);
+        assert.equal(await button('Stop').isEnabled(), true);
         await button('Add resolver').click();
         const endpoint = 'https://dns.example.org:8443/client/abc';
         const urlInput = page.getByLabel('DoH URL', {exact:true});
@@ -40,9 +51,14 @@ const assert = require('node:assert/strict');
         assert.notEqual(pinned, stamp);
         assert.equal(await urlInput.inputValue(), endpoint);
         await button('Add').click();
-        assert.equal(await page.locator('.dcp input[type="checkbox"]').count(), count + 1);
+        assert.equal(await resolverBoxes.count(), count + 1);
         const row = page.locator('.dcp-table tbody tr').filter({hasText:'dns.example.org'});
         await row.getByRole('checkbox').check();
+        assert.equal(await button('Save & Apply').isEnabled(), true);
+        await button('Restart').click();
+        await page.getByText('DNSCrypt Proxy restarted. The DNS check passed.', {exact:true}).waitFor();
+        await page.getByRole('button', {name:'Restart', exact:true, disabled:false}).waitFor();
+        assert.equal(await row.getByRole('checkbox').isChecked(), true);
         assert.equal(await button('Save & Apply').isEnabled(), true);
         await row.getByRole('button', {name:'Edit', exact:true}).click();
         assert.equal(await urlInput.inputValue(), endpoint);
@@ -50,7 +66,7 @@ const assert = require('node:assert/strict');
         assert.equal(await preview.inputValue(), pinned);
         await button('Delete…').click();
         await button('Delete resolver').click();
-        assert.equal(await page.locator('.dcp input[type="checkbox"]').count(), count);
+        assert.equal(await resolverBoxes.count(), count);
         assert.equal(await button('Save & Apply').isDisabled(), true);
 
         const bootstrap = page.getByLabel('Bootstrap DNS servers');
