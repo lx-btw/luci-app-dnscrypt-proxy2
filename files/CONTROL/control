@@ -1,0 +1,8 @@
+Package: luci-app-dnscrypt-proxy2
+Version: 1.2.2-2
+Architecture: aarch64_cortex-a53
+Depends: libc, libgcc1, luci-base, rpcd, dnscrypt-proxy2
+Section: luci
+Priority: optional
+Description: Manage and test dnscrypt-proxy2 resolvers in LuCI
+Installed-Size: 0

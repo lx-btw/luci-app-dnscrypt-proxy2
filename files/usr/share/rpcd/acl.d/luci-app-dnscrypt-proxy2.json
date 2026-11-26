@@ -1,0 +1,7 @@
+{
+  "luci-app-dnscrypt-proxy2": {
+    "description": "Manage DNSCrypt Proxy resolvers",
+    "read": { "ubus": { "luci.dnscrypt-proxy2": [ "read", "status", "overview" ] } },
+    "write": { "ubus": { "luci.dnscrypt-proxy2": [ "test", "apply", "test_all", "diagnose", "restore" ] } }
+  }
+}
